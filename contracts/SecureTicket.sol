@@ -14,6 +14,10 @@ contract SecureTicket is AccessControl, Pausable, EIP712, ReentrancyGuard {
     uint256 public constant MAX_PROOF_LIFETIME = 120;
     uint256 public constant PLATFORM_FEE_BPS = 500;
     uint256 public constant BPS = 10_000;
+    uint256 public constant RESALE_FEE_BPS = 300;
+    bytes32 public constant RESOLD_CHECKIN_TYPEHASH = keccak256(
+        "ResoldCheckIn(uint256 ticketId,address scanner,bytes32 nonce,uint256 issuedAt,uint256 expiresAt,uint256 ownershipVersion)"
+    );
     bytes32 public constant CHECKIN_TYPEHASH = keccak256(
         "CheckIn(uint256 ticketId,address scanner,bytes32 nonce,uint256 issuedAt,uint256 expiresAt)"
     );
@@ -35,6 +39,11 @@ contract SecureTicket is AccessControl, Pausable, EIP712, ReentrancyGuard {
         bool settled;
     }
 
+    struct ResaleListing { address seller; uint256 listingId; }
+
+    mapping(uint256 => ResaleListing) public resaleListings;
+    mapping(uint256 => uint256) public ownershipVersion;
+
     mapping(uint256 => Event) public events;
     mapping(uint256 => Ticket) public tickets;
     mapping(uint256 => mapping(address => bool)) public scanners;
@@ -54,6 +63,10 @@ contract SecureTicket is AccessControl, Pausable, EIP712, ReentrancyGuard {
     event RefundCredited(uint256 indexed ticketId, address indexed customer, uint256 amount);
     event EventSettled(uint256 indexed eventId, uint256 organizerAmount, uint256 platformFee);
     event Withdrawal(address indexed recipient, uint256 amount);
+    event ResaleListed(uint256 indexed ticketId, address indexed seller, uint256 listingId, uint256 price);
+    event ResaleCancelled(uint256 indexed ticketId, uint256 listingId);
+    event TicketResold(uint256 indexed ticketId, address indexed seller, address indexed buyer,
+        uint256 price, uint256 platformFee, uint256 newOwnershipVersion);
 
     constructor() EIP712("SecureTicketX", "1") {
         treasury = msg.sender;
@@ -126,6 +139,65 @@ contract SecureTicket is AccessControl, Pausable, EIP712, ReentrancyGuard {
         emit TicketIssued(id, eventId, owner);
     }
 
+    // Face-value resale only. The original primary payment stays in escrow.
+    function _requireResellable(uint256 ticketId) private view {
+        require(ticketId > 0 && ticketId <= ticketCount, "Fake ticket");
+        Ticket storage t = tickets[ticketId];
+        Sale storage s = sales[t.eventId];
+        require(!t.used, "Ticket already used");
+        require(s.price != 0, "Not a paid ticket");
+        require(!s.cancelled, "Event cancelled");
+        require(!s.settled && block.timestamp < s.startsAt, "Resale closed");
+        require(!refunded[ticketId], "Already refunded");
+    }
+
+    function listForResale(uint256 ticketId) external whenNotPaused returns (uint256 listingId) {
+        _requireResellable(ticketId);
+        require(tickets[ticketId].owner == msg.sender, "Not ticket owner");
+        ResaleListing storage listing = resaleListings[ticketId];
+        require(listing.seller == address(0), "Already listed");
+        listingId = ++listing.listingId;
+        listing.seller = msg.sender;
+        emit ResaleListed(ticketId, msg.sender, listingId, sales[tickets[ticketId].eventId].price);
+    }
+
+    // Listing cancellation is available even during an emergency pause.
+    function cancelResale(uint256 ticketId) external {
+        ResaleListing storage listing = resaleListings[ticketId];
+        require(listing.seller != address(0), "Not listed");
+        require(listing.seller == msg.sender && tickets[ticketId].owner == msg.sender, "Not ticket owner");
+        listing.seller = address(0);
+        emit ResaleCancelled(ticketId, listing.listingId);
+    }
+
+    // The buyer binds the purchase to a particular seller and listing revision.
+    // No external calls here: seller and platform withdraw credited balances later.
+    function buyResale(uint256 ticketId, address expectedSeller, uint256 expectedListingId)
+        external payable whenNotPaused
+    {
+        _requireResellable(ticketId);
+        Ticket storage t = tickets[ticketId];
+        ResaleListing storage listing = resaleListings[ticketId];
+        address seller = listing.seller;
+        require(seller != address(0), "Not listed");
+        require(seller == expectedSeller && listing.listingId == expectedListingId, "Listing changed");
+        require(t.owner == seller, "Listing changed");
+        require(msg.sender != seller, "Cannot buy own ticket");
+        require(!hasTicket[t.eventId][msg.sender], "Ticket already owned");
+        uint256 price = sales[t.eventId].price;
+        require(msg.value == price, "Incorrect payment");
+        uint256 fee = price * RESALE_FEE_BPS / BPS;
+
+        listing.seller = address(0);
+        hasTicket[t.eventId][seller] = false;
+        hasTicket[t.eventId][msg.sender] = true;
+        t.owner = msg.sender;
+        uint256 newVersion = ++ownershipVersion[ticketId];
+        pendingWithdrawals[seller] += price - fee;
+        pendingWithdrawals[treasury] += fee;
+        emit TicketResold(ticketId, seller, msg.sender, price, fee, newVersion);
+    }
+
     function verifyTicket(uint256 ticketId) public view returns (bool) {
         return !paused() && ticketId > 0 && ticketId <= ticketCount
             && !tickets[ticketId].used && !sales[tickets[ticketId].eventId].cancelled;
@@ -149,11 +221,23 @@ contract SecureTicket is AccessControl, Pausable, EIP712, ReentrancyGuard {
         require(expiresAt >= block.timestamp, "Authentication expired");
         require(expiresAt >= issuedAt, "Invalid expiration");
         require(expiresAt - issuedAt <= MAX_PROOF_LIFETIME, "Proof lifetime too long");
-        bytes32 structHash = keccak256(abi.encode(CHECKIN_TYPEHASH, ticketId, msg.sender, nonce, issuedAt, expiresAt));
+        bytes32 structHash = _checkInStructHash(ticketId, nonce, issuedAt, expiresAt);
         require(ECDSA.recover(_hashTypedDataV4(structHash), signature) == t.owner, "Invalid ownership signature");
         usedNonces[msg.sender][nonce] = true;
         t.used = true;
         emit SecureCheckIn(ticketId, t.owner, msg.sender, nonce, block.timestamp);
+    }
+
+    // Preserve the original EIP-712 type for tickets never transferred.
+    // Every subsequent owner must sign the current ownership version.
+    function _checkInStructHash(uint256 ticketId, bytes32 nonce, uint256 issuedAt, uint256 expiresAt)
+        private view returns (bytes32)
+    {
+        uint256 version = ownershipVersion[ticketId];
+        if (version == 0) {
+            return keccak256(abi.encode(CHECKIN_TYPEHASH, ticketId, msg.sender, nonce, issuedAt, expiresAt));
+        }
+        return keccak256(abi.encode(RESOLD_CHECKIN_TYPEHASH, ticketId, msg.sender, nonce, issuedAt, expiresAt, version));
     }
 
     // Cancel before the scheduled end. All paid tickets are refundable,
