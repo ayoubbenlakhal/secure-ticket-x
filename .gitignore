@@ -1,0 +1,25 @@
+cat >> .gitignore <<'EOF'
+
+# Dependencies
+node_modules/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+keystore/
+
+# Hardhat generated files
+artifacts/
+cache/
+coverage/
+typechain-types/
+
+# Backups
+*.backup
+
+# macOS
+.DS_Store
+EOF
